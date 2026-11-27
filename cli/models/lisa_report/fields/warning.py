@@ -78,13 +78,21 @@ class Warning:
     explanation: str | None = None
 
     def __init__(self, message, location=None, cfg=None, text=None, context=None, targetKind=None,
-                 definite=False, refuted=False, reproducingInputs=(), explanation=None, **_):
+                 definite=False, refuted=False, reproducingInputs=(), explanation=None, verification=None, **_):
         self.message = message
         self.location = location
         self.cfg = cfg
         self.text = text
         self.context = context
         self.target_kind = targetKind
+        # newer versions of LiSA nest the verdict of the verification in a separate object, whose outcome is one of
+        # "confirmed", "possible" and "refuted"
+        if verification:
+            outcome = verification.get("outcome")
+            definite = outcome == "confirmed"
+            refuted = outcome == "refuted"
+            reproducingInputs = verification.get("reproducingInputs", reproducingInputs)
+            explanation = verification.get("explanation", explanation)
         self.definite = bool(definite)
         self.refuted = bool(refuted)
         self.reproducing_inputs = [
