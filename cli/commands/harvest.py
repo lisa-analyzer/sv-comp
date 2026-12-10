@@ -130,7 +130,11 @@ def __construct_task_definition(tool: Tool, paths_to_definition_files: list[str]
             continue
 
         input_files = ""
-        for file in __filter_out_subdirs(task_data["input_files"]):
+        # a single input file may be given as a string, instead of a list
+        task_inputs = task_data["input_files"]
+        if isinstance(task_inputs, str):
+            task_inputs = [task_inputs]
+        for file in __filter_out_subdirs(task_inputs):
             input_file = (
                 config.path_to_sv_comp_benchmark_dir
                 / tool.language
