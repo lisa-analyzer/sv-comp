@@ -1,0 +1,34 @@
+# JLiSA, the Java frontend of LiSA (https://github.com/lisa-analyzer/jlisa), with its witness validator jlisa-wit
+name: jlisa
+language: java
+home: jlisa-0.1
+properties: [valid-assert, no-runtime-exception]
+
+version: ["{java}", -cp, "{home}/lib/*", it.unive.jlisa.Main, -v]
+
+check:
+  command:
+    - "{java}"
+    - ["-Xmx{max_memory}G"]
+    - [-cp, "{home}/lib/*", it.unive.jlisa.Main, check]
+    - [-s, "{inputs}"]
+    - [-o, "{output_dir}", -n, ConstantPropagation, -m, Statistics, -c, Assert, -t, Combined, --certification]
+    - [-l, "{log_level}"]
+    - [--svcomp-property, "{property_file}"]
+    - [--z3, "{z3}"]
+    - [--time-limit, "{time_limit}"]
+    - [-d, -e, "{debug}"]
+  violation_witness: "{output_dir}/witness/{property}/witness.yml"
+
+validate-violation:
+  command: ["{java}", --add-modules, jdk.jdi, -cp, "{home}/lib/*", it.unive.jlisa.Main, validate, -l, ERROR,
+            --type, violation, --witness, "{witness}", --svcomp-property, "{property_file}", --source, "{inputs}"]
+
+validate-correctness:
+  command: ["{java}", --add-modules, jdk.jdi, -cp, "{home}/lib/*", it.unive.jlisa.Main, validate, -l, ERROR,
+            --type, correctness, --witness, "{witness}", --svcomp-property, "{property_file}", --source, "{inputs}"]
+
+build:
+  run: [./gradlew, clean, build, --refresh-dependencies, -x, test, -x, spotlessApply, -x, spotlessCheck,
+        --no-configuration-cache]
+  distribution: build/distributions/*.zip

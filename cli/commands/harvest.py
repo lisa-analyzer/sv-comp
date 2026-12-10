@@ -18,6 +18,7 @@ from cli.models.config import Config
 from cli.utils.util import json_serializer
 from cli.models.task_definition.fields.property import Property
 from cli.models.task_definition.task_definition import TaskDefinition
+from cli.tools.tool import Tool, current
 
 # CLI setup
 cli = typer.Typer()
@@ -33,19 +34,19 @@ def harvest(
     )
 ):
     """
-        Harvests task definitions (.yml files) and saves them in tasks.json
+        Harvests the task definitions (.yml files) of the language of the tool, with the properties that it
+        supports, and saves them in tasks.json, in the folder of the tool in the output directory
     """
 
-    if config.is_empty():
-        typer.echo("Configuration is empty. Run [bold]setup[/bold] first!")
-        raise typer.Exit()
+    config.validate()
+    tool = current()
 
-    rich.print("[yellow]Harvesting task definitions from SV-COMP benchmark directory...[/yellow]")
+    rich.print(f"[yellow]Harvesting the {tool.language} task definitions from SV-COMP benchmark directory...[/yellow]")
 
-    definitions = fetch_tasks()
+    definitions = fetch_tasks(tool)
     if only is not None:
         definitions = __keep_only(definitions, only)
-    __save_tasks(definitions)
+    __save_tasks(tool, definitions)
 
 
 def __keep_only(definitions: list[TaskDefinition], only: Path) -> list[TaskDefinition]:
@@ -63,49 +64,48 @@ def __keep_only(definitions: list[TaskDefinition], only: Path) -> list[TaskDefin
     rich.print(f"[yellow]Kept {len(kept)} of {len(definitions)} tasks from[/yellow] [italic]{only}[/italic].")
     return kept
 
-def fetch_tasks(benchmark_dir_path_from_cli: Optional[Path] = None) -> list[TaskDefinition]:
+def fetch_tasks(tool: Tool, benchmark_dir_path_from_cli: Optional[Path] = None) -> list[TaskDefinition]:
     """
-        Main function to harvest task definitions. Left as public for other commands to use
+        Main function to harvest task definitions: those of the language of the tool, with only the properties
+        that it supports (tasks with none of them are skipped). Left as public for other commands to use
     """
-    raw_task_files = __harvest_tasks(benchmark_dir_path_from_cli)
-    definitions = __construct_task_definition(raw_task_files)
+    raw_task_files = __harvest_tasks(tool, benchmark_dir_path_from_cli)
+    definitions = __construct_task_definition(tool, raw_task_files)
 
-    return definitions
+    return [d for d in definitions if d.properties]
 
-def get_tasks() -> list[TaskDefinition]:
+
+def tasks_file(tool: Tool) -> Path:
     """
-        Returns tasks they have been harvested and saved in tasks.json
+        The tasks.json file of the given tool, in its folder in the output directory
     """
 
-    tasks_file = config.path_to_output_dir / "tasks.json"
-    with tasks_file.open(encoding="utf-8") as f:
+    return config.tool_dir(tool.name) / "tasks.json"
+
+
+def get_tasks(tool: Tool) -> list[TaskDefinition]:
+    """
+        Returns the tasks of the given tool that have been harvested and saved in tasks.json
+    """
+
+    path = tasks_file(tool)
+    if not path.is_file():
+        rich.print(f"[bold red]No tasks for {tool.name}[/bold red] ({path} not found): run "
+                   "[bold]harvest[/bold] first!")
+        raise typer.Exit(code=1)
+    with path.open(encoding="utf-8") as f:
         raw_tasks = json.load(f)
 
     return [TaskDefinition(**t) for t in raw_tasks]
 
 
-def get_task(file_name: str) -> TaskDefinition | None:
-    """
-        Returns a task definition by a filename (e.g. "StringValueOf09.yml")
-    """
-    tasks_file = config.path_to_output_dir / "tasks.json"
-    with tasks_file.open(encoding="utf-8") as f:
-        raw_tasks = json.load(f)
-
-    for raw_task in raw_tasks:
-        if raw_task["file_name"] == file_name:
-            return TaskDefinition(**raw_task)
-
-    return None
-
-
-def __harvest_tasks(benchmark_dir_path_from_cli: Optional[Path] = None) -> list[str]:
+def __harvest_tasks(tool: Tool, benchmark_dir_path_from_cli: Optional[Path] = None) -> list[str]:
     paths_to_definition_files: list[str] = []
 
     if benchmark_dir_path_from_cli:
         config.path_to_sv_comp_benchmark_dir = benchmark_dir_path_from_cli
 
-    for root, dirs, files in os.walk(config.path_to_sv_comp_benchmark_dir / "java"):
+    for root, dirs, files in os.walk(config.path_to_sv_comp_benchmark_dir / tool.language):
         for file in files:
             if file.endswith(".yml"):
                 paths_to_definition_files.append(os.path.join(root, file))
@@ -113,7 +113,7 @@ def __harvest_tasks(benchmark_dir_path_from_cli: Optional[Path] = None) -> list[
     return paths_to_definition_files
 
 
-def __construct_task_definition(paths_to_definition_files: list[str]) -> list[TaskDefinition]:
+def __construct_task_definition(tool: Tool, paths_to_definition_files: list[str]) -> list[TaskDefinition]:
     definitions: List[TaskDefinition] = []
 
     for path_str in paths_to_definition_files:
@@ -133,7 +133,7 @@ def __construct_task_definition(paths_to_definition_files: list[str]) -> list[Ta
         for file in __filter_out_subdirs(task_data["input_files"]):
             input_file = (
                 config.path_to_sv_comp_benchmark_dir
-                / "java"
+                / tool.language
                 / path.parent
                 / file
             )
@@ -145,6 +145,7 @@ def __construct_task_definition(paths_to_definition_files: list[str]) -> list[Ta
                 expected_verdict=prop["expected_verdict"]
             )
             for prop in task_data.get("properties", [])
+            if Path(prop["property_file"]).stem in tool.properties
         ]
 
         definitions.append(TaskDefinition(
@@ -157,12 +158,13 @@ def __construct_task_definition(paths_to_definition_files: list[str]) -> list[Ta
     return definitions
 
 
-def __save_tasks(definitions: list[TaskDefinition]) -> None:
+def __save_tasks(tool: Tool, definitions: list[TaskDefinition]) -> None:
 
-    tasks_file: Path = config.path_to_output_dir / "tasks.json"
-    tasks_file.write_text(json.dumps(definitions, indent=4, default=json_serializer))
+    path = tasks_file(tool)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(definitions, indent=4, default=json_serializer))
 
-    rich.print("[green]Task definitions saved to[/green] [italic]tasks.json[/italic].")
+    rich.print(f"[green]{len(definitions)} task definitions saved to[/green] [italic]{path}[/italic].")
     rich.print("Proceed to [bold magenta]analyse[/bold magenta] command.")
 
 

@@ -2,327 +2,165 @@
 import json
 import os
 from collections import Counter
+from pathlib import Path
 
 # Load vendored packages
 from vendor.package_loader import load_packages
 
 load_packages()
 
-# Project-local imports
-import pandas
-
 # Third-party imports
+import pandas
 import rich
 import typer
-from pandas import DataFrame, concat
+from pandas import DataFrame
 from rich.text import Text
 
-from cli.commands.harvest import get_task, get_tasks
+# Project-local imports
+from cli.commands.analyse import RESULTS_DIR, TIMED_OUT_FILE, read_validation, run_name
+from cli.commands.harvest import get_tasks
 from cli.models.config import Config
 from cli.models.lisa_report.lisa_report import LisaReport
-from cli.models.property import Property, SVCOMP_NAMES
 from cli.models.task_definition.task_definition import TaskDefinition
-from cli.utils.jlisa import WITNESS_CORRECT
-from cli.utils.bug_finding import read_bug_finding
-from cli.utils.witness_validation import read_validation
-from cli.utils.util import (
-    AssertClassification,
-    RuntimeClassification,
-    classify_asserts,
-    classify_runtime,
-)
+from cli.tools.runs import CORRECTNESS, VIOLATION, WITNESS_OF_VERDICT, is_confirmed, read_report, witness_path
+from cli.tools.tool import CHECK, Tool, current
 
 # CLI setup
 cli = typer.Typer()
 config = Config.get()
 
-ASSERTIONS_TRUE = "Assertions set to TRUE"
-ASSERTIONS_FALSE = "Assertions set to FALSE"
-RUNTIME_TRUE = "Runtime exceptions set to TRUE"
-RUNTIME_FALSE = "Runtime exceptions set to FALSE"
+REFUTED_WARNING = "the tool refuted all its warnings"
+POSSIBLE_WARNING = "the tool produced POSSIBLE warnings, and no DEFINITE one"
+DEFINITE_WARNING = "the tool produced DEFINITE warnings"
+NO_WARNINGS = "the tool produced no warnings"
 
-REFUTED_WARNING = "LiSA refuted all its warnings"
-POSSIBLE_WARNING = "LiSA produced POSSIBLE warnings, and no DEFINITE one"
-DEFINITE_WARNING = "LiSA produced DEFINITE warnings"
-NO_WARNINGS = "LiSA produced no warnings"
-
-# The column of the results with the reasons why warnings stayed possible, when the verdict of jlisa is UNKNOWN
+# The column of the results with the reasons why warnings stayed possible, when the verdict is UNKNOWN
 POSSIBLE_COLUMN = "Possible because"
+COLUMNS = ["Test case", "Virdict", "Score", "Due to", "Num Bottom", "Num Open Calls", "Witness", "Witness validation",
+           POSSIBLE_COLUMN]
 
-# The properties, for each name of the folder of the results of the run checking it (results/<task>/<property>)
-PROPERTIES = {name: property for property, name in SVCOMP_NAMES.items()}
+# The files with the errors of the frontend and of the analysis that LiSA frontends write with their debug files, and
+# the verdict of the runs with them
+ERROR_FILES = {
+    "frontend.csv": "UNKNOWN (parsing)",
+    "frontend-noparsing.csv": "UNKNOWN (frontend)",
+    "analysis.csv": "UNKNOWN (analysis)",
+}
+# The tables of the errors, from each error file
+ERROR_TABLES = {"frontend.csv": "parsing.csv", "frontend-noparsing.csv": "frontend.csv", "analysis.csv": "analysis.csv"}
+
+# The kinds of witnesses, with how the summary names them and the verdict they go with
+WITNESS_KINDS = ((VIOLATION, "Violation witnesses", "FALSE"), (CORRECTNESS, "Correctness witnesses", "TRUE"))
 
 
 @cli.command()
 def statistics():
     """
-    Computes statistics on analysis results
+    Computes statistics on the results of analyse
     """
-    output_dir = os.path.join(str(config.path_to_output_dir), "results")
+    tool = current()
+    tool_dir = config.tool_dir(tool.name)
+    results = tool_dir / RESULTS_DIR
+    tasks = get_tasks(tool)
 
-    parsing_error_table = None
-    frontend_error_table = None
-    analysis_error_table = None
-    score_table = DataFrame()
-    svcomp_scores = DataFrame()
-    all_bottoms = []
-    all_opens = []
+    timed_out = set()
+    if (tool_dir / TIMED_OUT_FILE).is_file():
+        timed_out = {line.strip() for line in (tool_dir / TIMED_OUT_FILE).read_text().splitlines() if line.strip()}
 
-    parsing_error_counter = 0
-    frontend_error_counter = 0
-    analysis_error_counter = 0
+    rows = []
+    error_tables = {}
+    error_counters = Counter()
+    bottoms = []
+    opens = []
+    for task in tasks:
+        for name in task.property_names():
+            run = run_name(task, name)
+            output_dir = results / task.file_name / name
+            label = f"{task.file_name}|{name}|{task.expected(name)}"
+            if run in timed_out:
+                rows.append(__row(label, "TIMEOUT", 0))
+                continue
+            if not output_dir.is_dir():
+                continue
 
-    timed_out_tasks = []
-    if os.path.exists(f"{config.path_to_output_dir!s}/timed_out.txt"):
-        with open(f"{config.path_to_output_dir!s}/timed_out.txt", "r") as f:
-            timed_out_tasks = [line.strip() for line in f]
+            errors = [file for file in ERROR_FILES if (output_dir / file).is_file()]
+            if errors:
+                # the first error, in the order of the phases (frontend, then analysis)
+                rows.append(__row(label, ERROR_FILES[errors[0]], 0))
+                error_tables[errors[0]] = __add_errors(output_dir / errors[0], error_tables.get(errors[0]), run)
+                error_counters[errors[0]] += 1
+                continue
 
-    def process_csv(file_path, dataframe, test_case):
-        temp = (
-            pandas.read_csv(file_path, sep=";")[["Message", "Type"]]
-            .groupby(["Message"])
-            .count()
-        )
-        return __add_row(temp, dataframe, test_case)
+            try:
+                report = read_report(output_dir)
+            except (OSError, ValueError, TypeError) as e:
+                # the tool did not produce a complete report (e.g., it was killed while writing it), without
+                # recording an error
+                rich.print(f"[red]No valid report for {run}: {e}[/red]")
+                rows.append(__row(label, "UNKNOWN (no report)", 0))
+                error_counters["analysis.csv"] += 1
+                continue
+            rows.append(__score(tool, task, name, label, report, output_dir))
+            bottoms += [(run, n.describe()) for n in report.get_bottom_notices()]
+            opens += [(run, n.describe()) for n in report.get_open_call_notices()]
 
-    for dir_name in os.listdir(output_dir):
-        task_dir = os.path.join(output_dir, dir_name)
-        if not os.path.isdir(task_dir):
-            continue
-
-        # the runs of the task: one for each property, as in SV-COMP (results/<task>/<property>), or a single one
-        # checking all of them (results/<task>, as in older runs)
-        runs = [
-            (os.path.join(task_dir, name), PROPERTIES[name])
-            for name in sorted(os.listdir(task_dir))
-            if name in PROPERTIES and os.path.isdir(os.path.join(task_dir, name))
-        ]
-        if not runs:
-            runs = [(task_dir, None)]
-
-        for results_dir, only in runs:
-            run = dir_name if only is None else f"{dir_name}/{SVCOMP_NAMES[only]}"
-            treated = False
-
-            for file in os.listdir(results_dir):
-                file_path = os.path.join(results_dir, file)
-
-                if file == "frontend.csv":
-                    parsing_error_table = process_csv(file_path, parsing_error_table, dir_name)
-                    svcomp_iteration_df = __to_svcomp_table_entry(
-                        dir_name, "UNKNOWN (parsing)", 0, only
-                    )
-                    svcomp_scores = svcomp_scores._append(svcomp_iteration_df)
-                    parsing_error_counter += 1
-                    treated = True
-
-                elif file == "frontend-noparsing.csv":
-                    frontend_error_table = process_csv(file_path, frontend_error_table, dir_name)
-                    svcomp_iteration_df = __to_svcomp_table_entry(
-                        dir_name, "UNKNOWN (frontend)", 0, only
-                    )
-                    svcomp_scores = svcomp_scores._append(svcomp_iteration_df)
-                    frontend_error_counter += 1
-                    treated = True
-
-                elif file == "analysis.csv":
-                    analysis_error_table = process_csv(file_path, analysis_error_table, dir_name)
-                    svcomp_iteration_df = __to_svcomp_table_entry(
-                        dir_name, "UNKNOWN (analysis)", 0, only
-                    )
-                    svcomp_scores = svcomp_scores._append(svcomp_iteration_df)
-                    analysis_error_counter += 1
-                    treated = True
-
-            if not treated and run not in timed_out_tasks:
-                try:
-                    svcomp_iteration_df, bottoms, opens = __compute_score(results_dir, dir_name, only)
-                except (OSError, json.JSONDecodeError) as e:
-                    # jlisa did not produce a complete report (e.g., it was killed
-                    # while writing it), without recording an error
-                    rich.print(f"[red]No valid report for {run}: {e}[/red]")
-                    svcomp_iteration_df = __to_svcomp_table_entry(dir_name, "UNKNOWN (no report)", 0, only)
-                    svcomp_scores = svcomp_scores._append(svcomp_iteration_df)
-                    analysis_error_counter += 1
-                    continue
-                for notice in bottoms:
-                    all_bottoms.append((dir_name, notice.describe()))
-                for notice in opens:
-                    all_opens.append((dir_name, notice.describe()))
-                svcomp_scores = svcomp_scores._append(svcomp_iteration_df)
-
-    # timed out runs: <task>/<property> for runs checking one property, <task> for runs checking all of them
-    for t in timed_out_tasks:
-        name, _, property_name = t.partition("/")
-        svcomp_iteration_df = __to_svcomp_table_entry(name, "TIMEOUT", 0, PROPERTIES.get(property_name))
-        svcomp_scores = svcomp_scores._append(svcomp_iteration_df)
-
-    svcomp_scores, bug_finding = __apply_bug_finding(svcomp_scores, output_dir)
-
-    __save_output_csvs(
-        parsing_error_table,
-        frontend_error_table,
-        analysis_error_table,
-        svcomp_scores,
-        all_bottoms,
-        all_opens,
-    )
-    __save_summary(
-        svcomp_scores,
-        parsing_error_counter,
-        frontend_error_counter,
-        analysis_error_counter,
-        timed_out_tasks,
-        bug_finding,
-    )
+    scores = DataFrame(rows, columns=COLUMNS)
+    __save_output_csvs(tool_dir, error_tables, scores, bottoms, opens)
+    __save_summary(tool, tool_dir, tasks, scores, error_counters, len(timed_out))
 
 
-def __apply_bug_finding(scores: DataFrame, output_dir: str) -> tuple[DataFrame, bool]:
-    """
-    The results with the verdicts of the bug-finding fallback (`analyse --bug-finding-fallback`), where jlisa
-    ends with UNKNOWN or fails: a violation found gives "FALSE (bug finding)", scored as a FALSE result, with its
-    witness. The column "Score (jlisa)" keeps the score of jlisa alone. Also returns whether the bug-finding
-    fallback ran on some result.
-    """
-    scores = scores.reset_index(drop=True)
-    scores["Score (jlisa)"] = scores["Score"]
-    for column in ("Witness", "Witness validation"):
-        if column not in scores:
-            scores[column] = ""
-    ran = False
-    for i, row in scores.iterrows():
-        name, prop, expected = row["Test case"].split("|")
-        results_dir = __results_of(output_dir, name, Property(prop))
-        verdict = read_bug_finding(results_dir, Property(prop))
-        ran = ran or verdict != ""
-        if verdict != "FALSE":
-            continue
-        scores.at[i, "Virdict"] = "FALSE (bug finding)"
-        scores.at[i, "Score"] = 1 if expected == "False" else -16
-        scores.at[i, "Witness"] = __witness(results_dir, Property(prop))
-        scores.at[i, "Witness validation"] = __witness_validation(results_dir, Property(prop))
-    return scores, ran
+def __row(label: str, verdict: str, score: int, **values) -> list:
+    row = {"Test case": label, "Virdict": verdict, "Score": score, **values}
+    return [row.get(column, "") for column in COLUMNS]
 
 
-def __results_of(output_dir: str, name: str, property: Property) -> str:
-    """
-    The results of the run checking the given property of the task: results/<task>/<property>, or results/<task>
-    for runs checking all the properties of the task.
-    """
-    results_dir = os.path.join(output_dir, name, SVCOMP_NAMES[property])
-    return results_dir if os.path.isdir(results_dir) else os.path.join(output_dir, name)
-
-
-def __to_svcomp_table_entry(file_name, virdict, score, only: Property | None = None):
-    """
-    The results of the task with the given verdict and score, for each of its properties (or only the given one).
-    """
-    task: TaskDefinition = get_task(file_name)
-    svcomp_data = []
-    if task.are_runtime_exceptions_expected() is not None and only in (None, Property.RUNTIME):
-        svcomp_data.append(
-            [
-                f"{file_name}|runtime|{task.are_runtime_exceptions_expected()}",
-                virdict,
-                score,
-            ]
-        )
-    if task.are_assertions_expected() is not None and only in (None, Property.ASSERT):
-        svcomp_data.append(
-            [f"{file_name}|assert|{task.are_assertions_expected()}", virdict, score]
-        )
-    svcomp_iteration_df = DataFrame(
-        svcomp_data, columns=["Test case", "Virdict", "Score"]
-    )
-    return svcomp_iteration_df
-
-
-def __add_row(temp, dataframe, test_case):
-    temp["Test_cases"] = str(test_case) + "\n"
-    if dataframe is None:
-        dataframe = temp
+def __score(tool: Tool, task: TaskDefinition, name: str, label: str, report: LisaReport, output_dir: Path) -> list:
+    expected = task.expected(name)
+    verdict = report.verdict()
+    if expected:
+        score = {"TRUE": 2, "FALSE": -16}.get(verdict, 0)
+    elif expected is False:
+        score = {"TRUE": -32, "FALSE": 1}.get(verdict, 0)
     else:
-        merge = pandas.merge(
-            dataframe, temp, left_index=True, right_index=True, how="outer"
-        )
-        merge["Test_cases_x"] = merge["Test_cases_x"].fillna("")
-        merge["Test_cases_y"] = merge["Test_cases_y"].fillna("")
-        merge = merge.fillna(0)
-        merge["Type"] = merge["Type_x"] + merge["Type_y"]
-        merge["Test_cases"] = merge["Test_cases_x"].astype(str) + merge[
-            "Test_cases_y"
-        ].astype(str)
-        dataframe = merge[["Type", "Test_cases"]]
-    return dataframe
+        score = 0
+    if not report.warnings:
+        due_to = NO_WARNINGS
+    elif report.has_definite_warning():
+        due_to = DEFINITE_WARNING
+    elif verdict == "TRUE":
+        due_to = REFUTED_WARNING
+    else:
+        due_to = POSSIBLE_WARNING
+
+    # the witness that goes with the verdict, and the result of its validation (by analyse --validate-witnesses)
+    kind = WITNESS_OF_VERDICT.get(verdict)
+    witness = witness_path(tool, kind, output_dir, name) if kind else None
+    written = witness is not None and witness.is_file()
+    return __row(
+        label, verdict, score,
+        **{
+            "Due to": f"{name} expected {str(expected).upper()}, and {due_to}",
+            "Num Bottom": report.count_bottom_notices(),
+            "Num Open Calls": report.count_open_call_notices(),
+            "Witness": "yes" if written else "",
+            "Witness validation": read_validation(witness) if written else "",
+            # why the verification left warnings possible, for UNKNOWN verdicts only
+            POSSIBLE_COLUMN: __format_reasons(report.count_possible_reasons()) if verdict == "UNKNOWN" else "",
+        })
 
 
-def __compute_score(results_dir: str, file_name: str, only: Property | None = None) -> DataFrame:
-    task: TaskDefinition = get_task(file_name)
-    with open(os.path.join(results_dir, "report.json"), encoding="utf-8") as f:
-        lisa_report = LisaReport(**json.load(f))
-
-    sv_runtime, due_runtime, virdict_runtime = __score_runtime_exceptions(
-        task, lisa_report
-    )
-    sv_assert, due_assert, virdict_assert = __score_assertions(task, lisa_report)
-    # why the verification left warnings possible, for UNKNOWN verdicts only
-    possible_runtime = (
-        __format_reasons(lisa_report.count_possible_runtime_reasons()) if virdict_runtime == "UNKNOWN" else ""
-    )
-    possible_assert = (
-        __format_reasons(lisa_report.count_possible_assert_reasons()) if virdict_assert == "UNKNOWN" else ""
-    )
-
-    svcomp_data = []
-    if task.are_runtime_exceptions_expected() is not None and only in (None, Property.RUNTIME):
-        svcomp_data.append(
-            [
-                f"{file_name}|runtime|{task.are_runtime_exceptions_expected()}",
-                virdict_runtime,
-                sv_runtime,
-                "\n".join(due_runtime),
-                lisa_report.count_bottom_notices(),
-                lisa_report.count_open_call_notices(),
-                __witness(results_dir, Property.RUNTIME),
-                __witness_validation(results_dir, Property.RUNTIME),
-                possible_runtime,
-            ]
-        )
-    if task.are_assertions_expected() is not None and only in (None, Property.ASSERT):
-        svcomp_data.append(
-            [
-                f"{file_name}|assert|{task.are_assertions_expected()}",
-                virdict_assert,
-                sv_assert,
-                "\n".join(due_assert),
-                lisa_report.count_bottom_notices(),
-                lisa_report.count_open_call_notices(),
-                __witness(results_dir, Property.ASSERT),
-                __witness_validation(results_dir, Property.ASSERT),
-                possible_assert,
-            ]
-        )
-
-    svcomp_table = DataFrame(
-        svcomp_data,
-        columns=[
-            "Test case",
-            "Virdict",
-            "Score",
-            "Due to",
-            "Num Bottom",
-            "Num Open Calls",
-            "Witness",
-            "Witness validation",
-            POSSIBLE_COLUMN,
-        ],
-    )
-
-    return (
-        svcomp_table,
-        lisa_report.get_bottom_notices(),
-        lisa_report.get_open_call_notices(),
-    )
+def __add_errors(file: Path, table, run: str):
+    errors = pandas.read_csv(file, sep=";")[["Message", "Type"]].groupby(["Message"]).count()
+    errors["Test_cases"] = run + "\n"
+    if table is None:
+        return errors
+    merge = pandas.merge(table, errors, left_index=True, right_index=True, how="outer")
+    merge["Test_cases_x"] = merge["Test_cases_x"].fillna("")
+    merge["Test_cases_y"] = merge["Test_cases_y"].fillna("")
+    merge = merge.fillna(0)
+    merge["Type"] = merge["Type_x"] + merge["Type_y"]
+    merge["Test_cases"] = merge["Test_cases_x"].astype(str) + merge["Test_cases_y"].astype(str)
+    return merge[["Type", "Test_cases"]]
 
 
 def __format_reasons(reasons) -> str:
@@ -335,11 +173,9 @@ def __format_reasons(reasons) -> str:
 
 def __possible_reasons_lines(scores: DataFrame) -> list[str]:
     """
-    The lines of the summary with the reasons why the verification left warnings possible, over the results of
-    jlisa that are UNKNOWN: for each reason, how many results and warnings it affects.
+    The lines of the summary with the reasons why the verification left warnings possible, over the UNKNOWN
+    results: for each reason, how many results and warnings it affects.
     """
-    if POSSIBLE_COLUMN not in scores:
-        return []
     results = Counter()
     warnings = Counter()
     for cell in scores[POSSIBLE_COLUMN].fillna(""):
@@ -354,260 +190,88 @@ def __possible_reasons_lines(scores: DataFrame) -> list[str]:
         for reason in sorted(results, key=lambda r: (-results[r], r))
     ]
     lines[-1] += "\n"
-    return ["[italic]Why warnings stayed possible (UNKNOWN results of jlisa)[/italic]", *lines]
+    return ["[italic]Why warnings stayed possible (UNKNOWN results)[/italic]", *lines]
 
 
-def __witness(results_dir: str, property: Property) -> str:
-    """
-    "yes" if jlisa wrote the violation witness of the property, in witness/<property>/witness.yml of the
-    results of the task, otherwise "".
-    """
-    witness = os.path.join(results_dir, "witness", SVCOMP_NAMES[property], "witness.yml")
-    return "yes" if os.path.isfile(witness) else ""
+def __save_output_csvs(tool_dir: Path, error_tables: dict, scores: DataFrame, bottoms: list, opens: list):
+    for file, table in error_tables.items():
+        table.sort_values("Type", ascending=False).to_csv(tool_dir / ERROR_TABLES[file], index=True)
+
+    scores = scores.reset_index(drop=True)
+    scores["No."] = scores["Test case"].factorize()[0] + 1
+    scores.set_index("No.", inplace=True)
+    scores.to_csv(tool_dir / "svcomp.csv")
+
+    DataFrame(bottoms, columns=["Test case", "Notice"]).to_csv(tool_dir / "bottoms.csv")
+    DataFrame(opens, columns=["Test case", "Notice"]).to_csv(tool_dir / "opens.csv")
 
 
-def __witness_validation(results_dir: str, property: Property) -> str:
-    """
-    The verdict of jlisa-wit on the violation witness of the property (first line of validation.txt next to
-    the witness, written by `analyse --validate-witnesses`), or "" if the witness was not validated.
-    """
-    return read_validation(os.path.join(results_dir, "witness", SVCOMP_NAMES[property]))
+def __save_summary(tool: Tool, tool_dir: Path, tasks: list[TaskDefinition], scores: DataFrame,
+                   error_counters: Counter, timeouts: int):
+    # the number of tasks with each property
+    counts = {name: sum(1 for t in tasks if t.expected(name) is not None) for name in tool.properties}
+    counts = {name: n for name, n in counts.items() if n > 0}
+    properties = scores["Test case"].str.split("|").str[1]
+    score_of = {name: scores.loc[properties == name, "Score"].sum() for name in counts}
 
-
-def __score_assertions(
-    task: TaskDefinition, lisa_report: LisaReport
-) -> tuple[int, list[str]]:
-    sv_comp_score = 0
-    due_to: list[str] = []
-
-    expected = task.are_assertions_expected()
-    classification = classify_asserts(lisa_report)
-    virdict = classification.value[1]
-    if expected:  # TRUE
-        expected_res = ASSERTIONS_TRUE
-        match classification.value[1]:
-            case "TRUE":
-                sv_comp_score = 2
-            case "FALSE":
-                sv_comp_score = -16
-            case "UNKNOWN":
-                sv_comp_score = 0
-    elif expected is False:  # FALSE
-        expected_res = ASSERTIONS_FALSE
-        match classification.value[1]:
-            case "TRUE":
-                sv_comp_score = -32
-            case "FALSE":
-                sv_comp_score = 1
-            case "UNKNOWN":
-                sv_comp_score = 0
-    else:  # PROPERTY IS ABSENT
-        return 0, [], "UNKNOWN"
-
-    match classification:
-        case AssertClassification.NO_WARNINGS:
-            due_to.append(f"{expected_res}, and {NO_WARNINGS}")
-        case AssertClassification.ONLY_REFUTED:
-            due_to.append(f"{expected_res}, and {REFUTED_WARNING}")
-        case AssertClassification.POSSIBLE:
-            due_to.append(f"{expected_res}, and {POSSIBLE_WARNING}")
-        case AssertClassification.DEFINITE:
-            due_to.append(f"{expected_res}, and {DEFINITE_WARNING}")
-
-    return sv_comp_score, due_to, virdict
-
-
-def __score_runtime_exceptions(
-    task: TaskDefinition, lisa_report: LisaReport
-) -> tuple[int, list[str]]:
-    sv_comp_score = 0
-    due_to: list[str] = []
-
-    expected = task.are_runtime_exceptions_expected()
-    classification = classify_runtime(lisa_report)
-    virdict = classification.value[1]
-    if expected:  # TRUE
-        expected_res = RUNTIME_TRUE
-        match classification.value[1]:
-            case "TRUE":
-                sv_comp_score = 2
-            case "FALSE":
-                sv_comp_score = -16
-            case "UNKNOWN":
-                sv_comp_score = 0
-    elif expected is False:  # FALSE
-        expected_res = RUNTIME_FALSE
-        match classification.value[1]:
-            case "TRUE":
-                sv_comp_score = -32
-            case "FALSE":
-                sv_comp_score = 1
-            case "UNKNOWN":
-                sv_comp_score = 0
-    else:  # PROPERTY IS ABSENT
-        return 0, [], "UNKNOWN"
-
-    match classification:
-        case RuntimeClassification.NO_WARNINGS:
-            due_to.append(f"{expected_res}, and {NO_WARNINGS}")
-        case RuntimeClassification.ONLY_REFUTED:
-            due_to.append(f"{expected_res}, and {REFUTED_WARNING}")
-        case RuntimeClassification.POSSIBLE:
-            due_to.append(f"{expected_res}, and {POSSIBLE_WARNING}")
-        case RuntimeClassification.DEFINITE:
-            due_to.append(f"{expected_res}, and {DEFINITE_WARNING}")
-
-    return sv_comp_score, due_to, virdict
-
-
-def __save_output_csvs(
-    parsing_error_table=None,
-    frontend_error_table=None,
-    analysis_error_table=None,
-    svcomp_scores=None,
-    bottom_locations=None,
-    open_locations=None,
-):
-    def __save_sorted_csv(df, filename):
-        if df is not None:
-            sorted_df = df.sort_values("Type", ascending=False)
-            sorted_df.to_csv(
-                os.path.join(config.path_to_output_dir, filename), index=True
-            )
-
-    __save_sorted_csv(parsing_error_table, "parsing.csv")
-    __save_sorted_csv(frontend_error_table, "frontend.csv")
-    __save_sorted_csv(analysis_error_table, "analysis.csv")
-
-    if svcomp_scores is not None:
-        svcomp_scores = concat([svcomp_scores]).reset_index(drop=True)
-        svcomp_scores.index += 1
-        svcomp_scores["No."] = svcomp_scores["Test case"].factorize()[0] + 1
-        svcomp_scores.set_index("No.", inplace=True)
-        svcomp_scores.to_csv(os.path.join(config.path_to_output_dir, "svcomp.csv"))
-
-    bottoms_table = DataFrame(
-        bottom_locations,
-        columns=[
-            "Test case",
-            "Notice",
-        ],
-    )
-    bottoms_table.to_csv(os.path.join(config.path_to_output_dir, "bottoms.csv"))
-    opens_table = DataFrame(
-        open_locations,
-        columns=[
-            "Test case",
-            "Notice",
-        ],
-    )
-    opens_table.to_csv(os.path.join(config.path_to_output_dir, "opens.csv"))
-
-
-def __save_summary(
-    scores,
-    parsing_error_counter: int,
-    frontend_error_counter: int,
-    analysis_error_counter: int,
-    timed_out_tasks: list[str],
-    bug_finding: bool,
-):
-    all_tasks = get_tasks()
-    assert_tasks = 0
-    runtime_tasks = 0
-    for task in all_tasks:
-        if task.are_assertions_expected() is not None:
-            assert_tasks += 1
-        if task.are_runtime_exceptions_expected() is not None:
-            runtime_tasks += 1
-
-    # the results and scores of jlisa alone, and, when the bug-finding fallback ran, of jlisa with it
-    results_lines = __results_and_scores(scores, "Score (jlisa)", runtime_tasks, assert_tasks, "")
-    if bug_finding:
-        results_lines += __results_and_scores(scores, "Score", runtime_tasks, assert_tasks, " (jlisa + bug finding)")
-
-    count_bot = int(scores["Num Bottom"].sum())
-    count_open = int(scores["Num Open Calls"].sum())
-
-    # the violation witnesses of each property, and the correct FALSE results of that property (the verdict is
-    # FALSE and the expected verdict is False)
-    witness_lines = []
-    for name, label in (("runtime", "Runtime"), ("assert", "Assert")):
-        rows = scores.loc[scores["Test case"].str.contains(rf"\|{name}\|", na=False)]
-        # the rows of tasks with errors or timeouts have no witness. When every task has one, the column is missing
-        written = rows["Witness"] == "yes" if "Witness" in rows else pandas.Series(False, index=rows.index)
-        correct_false = rows["Virdict"].str.startswith("FALSE", na=False) & rows["Test case"].str.endswith("|False")
-        # the verdicts of jlisa-wit, when `analyse --validate-witnesses` ran
-        validations = rows["Witness validation"] if "Witness validation" in rows else pandas.Series("", index=rows.index)
-        checked = written & (validations.fillna("") != "")
-        validated = written & (validations == WITNESS_CORRECT)
-        validation_note = (
-            f"[bold blue]{int(validated.sum())}[/bold blue] validated successfully" if checked.any()
-            else "not validated"
-        )
-        witness_lines.append(
-            f"{label}: [bold blue]{int(written.sum())}[/bold blue] written ({validation_note}), "
-            f"[bold blue]{int((written & correct_false).sum())}[/bold blue] of {int(correct_false.sum())} "
-            "correct FALSE results with a witness"
-        )
-    witness_lines[-1] += "\n"
-
-    summary_lines = [
-        f"Test files: [bold blue]{len(all_tasks)}[/bold blue]",
-        f"Test files with assert task: [bold blue]{assert_tasks}[/bold blue]",
-        f"Test files with runtime exceptions task: [bold blue]{runtime_tasks}[/bold blue]",
-        f"Total tasks: [bold blue]{assert_tasks + runtime_tasks}[/bold blue]\n",
-        *results_lines,
-        "[italic]Violation witnesses[/italic]",
-        *witness_lines,
-        *__possible_reasons_lines(scores),
-        "[red bold]Errors[/red bold] (check corresponding .csv files)",
-        f"Parsing: [bold red]{parsing_error_counter}[/bold red]",
-        f"Frontend: [bold red]{frontend_error_counter}[/bold red]",
-        f"Analysis: [bold red]{analysis_error_counter}[/bold red]",
-        f"Timeouts: [bold red]{len(timed_out_tasks)}[/bold red]",
-        f"Number of suspicious bottom states computed: [bold red]{count_bot}[/bold red]",
-        f"Number of open calls produced: [bold red]{count_open}[/bold red]",
-    ]
-
-    for line in summary_lines:
-        rich.print(line)
-
-    summary_path = os.path.join(config.path_to_output_dir, "summary.txt")
-    with open(summary_path, "w") as f:
-        for line in summary_lines:
-            f.write(Text.from_markup(line).plain + "\n")
-
-
-def __results_and_scores(scores: DataFrame, column: str, runtime_tasks: int, assert_tasks: int,
-                         title: str) -> list[str]:
-    """
-    The lines of the summary with the results (passed, inconclusive, failed) and the scores of the given score
-    column, under the headers "Results" and "Scores" followed by the given title.
-    """
-    runtime = scores["Test case"].str.contains(r"\|runtime\|", na=False)
-    assert_ = scores["Test case"].str.contains(r"\|assert\|", na=False)
-
-    def counts(rows) -> str:
-        values = scores.loc[rows, column]
+    def results(rows) -> str:
+        values = scores.loc[rows, "Score"]
         return (f"[bold green]{(values > 0).sum()} passed[/bold green] / "
                 f"[bold yellow]{(values == 0).sum()} inconclusive[/bold yellow] / "
                 f"[bold red]{(values < 0).sum()} failed[/bold red]")
 
-    runtime_score = scores.loc[runtime, column].sum()
-    assert_score = scores.loc[assert_, column].sum()
-    norm_score = round(
-        ((runtime_score / runtime_tasks) + (assert_score / assert_tasks))
-        * ((runtime_tasks + assert_tasks) / 2)
-    )
-    return [
-        f"[italic]Results{title}[/italic]",
-        f"Overall: {counts(runtime | assert_)}",
-        f"Runtime: {counts(runtime)}",
-        f"Assert: {counts(assert_)}\n",
-        f"[italic]Scores{title}[/italic]",
-        f"Absolute: [bold green]{scores[column].sum()}[/bold green]",
-        f"Normalized: [bold green]{norm_score}[/bold green]",
-        f"Runtime: [bold blue]{runtime_score}[/bold blue]",
-        f"Assert: [bold yellow]{assert_score}[/bold yellow]\n",
+    # as in SV-COMP, each property weighs as much as the others, relative to its number of tasks
+    total = sum(counts.values())
+    normalized = round(sum(score_of[name] / n for name, n in counts.items()) * total / len(counts)) if counts else 0
+
+    lines = [
+        f"Test files: [bold blue]{len(tasks)}[/bold blue]",
+        *[f"Test files with {name} task: [bold blue]{n}[/bold blue]" for name, n in counts.items()],
+        f"Total tasks: [bold blue]{total}[/bold blue]\n",
+        "[italic]Results[/italic]",
+        f"Overall: {results(properties.notna())}",
+        *[f"{name}: {results(properties == name)}" for name in counts],
+        "",
+        "[italic]Scores[/italic]",
+        f"Absolute: [bold green]{scores['Score'].sum()}[/bold green]",
+        f"Normalized: [bold green]{normalized}[/bold green]",
+        *[f"{name}: [bold blue]{score_of[name]}[/bold blue]" for name in counts],
+        "",
     ]
+
+    # the witnesses of each property, and the correct results of that property with the verdict they go with
+    check = tool.operation(CHECK)
+    for kind, title, verdict in WITNESS_KINDS:
+        if not (check.violation_witness if kind == VIOLATION else check.correctness_witness):
+            continue
+        lines.append(f"[italic]{title}[/italic]")
+        for name in counts:
+            rows = scores.loc[properties == name]
+            written = (rows["Virdict"] == verdict) & (rows["Witness"] == "yes")
+            correct = (rows["Virdict"] == verdict) & rows["Test case"].str.endswith(f"|{verdict.capitalize()}")
+            validations = rows["Witness validation"].fillna("")
+            checked = written & (validations != "")
+            confirmed = written & validations.map(lambda result: is_confirmed(kind, result))
+            note = (f"[bold blue]{int(confirmed.sum())}[/bold blue] confirmed by validation" if checked.any()
+                    else "not validated")
+            lines.append(f"{name}: [bold blue]{int(written.sum())}[/bold blue] written ({note}), "
+                         f"[bold blue]{int((written & correct).sum())}[/bold blue] of {int(correct.sum())} correct "
+                         f"{verdict} results with a witness")
+        lines[-1] += "\n"
+
+    lines += [
+        *__possible_reasons_lines(scores),
+        "[red bold]Errors[/red bold] (check corresponding .csv files)",
+        f"Parsing: [bold red]{error_counters['frontend.csv']}[/bold red]",
+        f"Frontend: [bold red]{error_counters['frontend-noparsing.csv']}[/bold red]",
+        f"Analysis: [bold red]{error_counters['analysis.csv']}[/bold red]",
+        f"Timeouts: [bold red]{timeouts}[/bold red]",
+        f"Number of suspicious bottom states computed: [bold red]{int(scores['Num Bottom'].replace('', 0).sum())}[/bold red]",
+        f"Number of open calls produced: [bold red]{int(scores['Num Open Calls'].replace('', 0).sum())}[/bold red]",
+    ]
+
+    for line in lines:
+        rich.print(line)
+    with open(tool_dir / "summary.txt", "w") as f:
+        for line in lines:
+            f.write(Text.from_markup(line).plain + "\n")

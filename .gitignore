@@ -23,10 +23,15 @@ wheels/
 scp
 comparison.csv
 
+# the home folders of the tools, their archives and executables, made by build.sh
 /jlisa-*
-/jlisa.zip
-/jlisa.spec
+/pylisa-*
+/*.zip
+!/svcomp-benchmarks-main.zip
+/*.spec
 /tmp_test_*
+/tmp_dist_*
+/tmp_tools_*
 
-# z3, downloaded by build_jlisa.sh
+# z3, downloaded by build.sh
 /z3

@@ -1,13 +1,12 @@
 # Standard library imports
-import os
+import csv
 import shutil
-import signal
-import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Lock
+from typing import Annotated, Optional
 
 # Load vendored packages
 from vendor.package_loader import load_packages
@@ -15,240 +14,199 @@ from vendor.package_loader import load_packages
 load_packages()
 
 # Third-party imports
-from typing import Annotated
-
 import rich
 import typer
-from typing_extensions import Optional
-
-from cli.commands.harvest import fetch_tasks, get_tasks
 
 # Project-local imports
+from cli.commands.harvest import fetch_tasks, get_tasks
 from cli.models.config import Config
-from cli.models.property import SVCOMP_NAMES
 from cli.models.task_definition.task_definition import TaskDefinition
-from cli.utils.bug_finding import run_bug_finding_fallback
-from cli.utils.jlisa import BUG_FINDING_TIME_LIMIT, get_lisa_cmd, property_files, run_name
-from cli.utils.witness_validation import validate_run_witnesses
+from cli.tools.runs import (VALIDATIONS, WITNESS_OF_VERDICT, check_command, is_confirmed, read_report, run,
+                            validate, witness_path)
+from cli.tools.tool import CHECK, Tool, current
 
 # CLI setup
 cli = typer.Typer()
 config = Config.get()
 
+# The folder of the results of the runs, in the folder of the tool: results/<task>/<property>
+RESULTS_DIR = "results"
+# The runs that timed out, one per line (<task>/<property>), in the folder of the tool
+TIMED_OUT_FILE = "timed_out.txt"
+# The results of the validations of the witnesses, in the folder of the tool
+VALIDATIONS_FILE = "witness-validation.csv"
+# The file, next to each witness, with the result of its validation (first line) and its reason
+VALIDATION_FILE = "validation.txt"
 
-class WorkerTask:
-    def __init__(
-        self,
-        task: TaskDefinition,
-        property_file: str,
-        start_time: float,
-        timeout: int,
-        max_memory: int,
-        timed_out: list[str],
-        total_tasks: int,
-        task_idx: int,
-        lock: Lock,
-        bug_finding_time_limit: int | None,
-        dump_graphs: bool,
-        z3: str | None,
-        verifier: str,
-        certification: bool,
-    ):
+
+def run_name(task: TaskDefinition, property_name: str) -> str:
+    """
+    The name of the run checking the given property of the task, that is, the folder of its results in the results
+    of the tool: <task>/<property> (e.g. "Main.yml/valid-assert"), as each property of a task is checked by a run
+    of its own, as in SV-COMP
+    """
+    return f"{task.file_name}/{property_name}"
+
+
+class Run:
+    """
+    The check of a property of a task
+    """
+
+    def __init__(self, task: TaskDefinition, property_name: str, results: Path):
         self.task = task
-        # the property checked by this analysis: as in SV-COMP, each property of a task is checked by a run of
-        # its own, whose results go to results/<task>/<property>
-        self.property_file = property_file
-        self.start_time = start_time
-        self.timeout = timeout
-        self.max_memory = max_memory
-        self.timed_out = timed_out
-        self.total_tasks = total_tasks
-        self.task_idx = task_idx
-        self.lock = lock
-        # the time of the search of the bug-finding fallback, or None without it
-        self.bug_finding_time_limit = bug_finding_time_limit
-        self.dump_graphs = dump_graphs
-        # the z3 executable that jlisa uses to verify its warnings, or None for the one in the PATH
-        self.z3 = z3
-        # the verifier that jlisa uses to verify its warnings
-        self.verifier = verifier
-        # whether jlisa certifies the counterexamples it cannot confirm by validating their witnesses
-        self.certification = certification
+        self.property_name = property_name
+        self.property_file = task.property_file(property_name)
+        self.name = run_name(task, property_name)
+        self.output_dir = results / task.file_name / property_name
 
 
 @cli.command()
 def analyse(
     benchdir: Annotated[
         Optional[Path],
-        typer.Option(
-            "--benchdir", "-b", help="Path to the SV-COMP benchmark directory"
-        ),
-    ] = None,
-    lisadir: Annotated[
-        Optional[Path],
-        typer.Option(
-            "--lisadir",
-            "-l",
-            help="Path to the LiSA instance",
-        ),
+        typer.Option("--benchdir", "-b", help="Path to the SV-COMP benchmark directory (the tasks are harvested "
+                                              "from it, instead of being read from tasks.json)"),
     ] = None,
     outdir: Annotated[
         Optional[Path],
-        typer.Option("--outdir", "-o", help="Path to the output directory"),
+        typer.Option("--outdir", "-o", help="Path to the output directory (the results go to the folder of the "
+                                            "tool in it)"),
     ] = None,
     timeout: Annotated[
-        Optional[int],
-        typer.Option("--timeout", "-t", help="Timeout for each analysis in seconds"),
+        int,
+        typer.Option("--timeout", "-t", help="Timeout for each analysis in seconds, also given to the tool as its "
+                                             "time limit"),
     ] = 300,  # 5 minutes
     max_memory: Annotated[
-        Optional[int],
-        typer.Option(
-            "--max-memory", "-m", help="Maximum memory for each analysis in GB"
-        ),
+        int,
+        typer.Option("--max-memory", "-m", help="Maximum memory for each analysis in GB"),
     ] = 10,  # 10 GB
     parallelism: Annotated[
-        Optional[int],
+        int,
         typer.Option("--parallelism", "-p", help="Number of parallel analyses to run"),
     ] = 1,
     validate_witnesses: Annotated[
         bool,
-        typer.Option(
-            "--validate-witnesses",
-            help="After the analyses, validate every violation witness written by jlisa with jlisa-wit",
-        ),
-    ] = False,
-    bug_finding_fallback: Annotated[
-        bool,
-        typer.Option(
-            "--bug-finding-fallback",
-            help="As check, after each analysis where jlisa ends with UNKNOWN or fails, look for a violation "
-                 "with the bug-finding mode of jlisa-wit",
-        ),
-    ] = False,
-    bug_finding_time_limit: Annotated[
-        int,
-        typer.Option("--bug-finding-time-limit", help="Time of the search of the bug-finding fallback, in seconds"),
-    ] = BUG_FINDING_TIME_LIMIT,
-    dump_graphs: Annotated[
-        bool,
-        typer.Option("--dump-graphs", help="Let jlisa also write the JSON graphs of the analyzed methods"),
+        typer.Option("--validate-witnesses", help="After the analyses, validate every witness written by the tool "
+                                                  "(if the tool supports their validation)"),
     ] = False,
     z3: Annotated[
         Optional[str],
-        typer.Option("--z3", help="Path to the z3 executable that jlisa uses to verify its warnings "
-                                  "(by default, the one in the PATH)"),
+        typer.Option("--z3", help="Path to the z3 executable that the tool uses (by default, the one in the PATH)"),
     ] = None,
-    combined_pdr: Annotated[
-        bool,
-        typer.Option("--combined-pdr", help="Let jlisa verify its warnings with the SV-COMP verifier, falling back "
-                                            "to model checking with z3 (by default, only through the results of "
-                                            "the analysis)"),
-    ] = False,
-    certification: Annotated[
-        bool,
-        typer.Option("--certification/--no-certification",
-                     help="Let jlisa certify the counterexamples that its verification cannot confirm by validating "
-                          "their violation witnesses (running the program with their values); enabled by default"),
-    ] = True,
+    tool_args: Annotated[
+        Optional[list[str]],
+        typer.Option("--tool-arg", "-X", help="An argument added to the command of the tool (can be repeated)"),
+    ] = None,
 ):
     """
-    Sends collected tasks to the LiSA instance for analysis
+    Checks each property of each harvested task with the tool, one run for each
     """
-    some_args_provided = any([benchdir, lisadir, outdir])
-    all_args_provided = all([benchdir, lisadir, outdir])
-
-    if some_args_provided and not all_args_provided:
-        raise typer.BadParameter(
-            "If any of --benchdir, --lisadir, or --outdir is used, all three must be provided."
-        )
-
-    tasks: list[TaskDefinition]
-    if all_args_provided:
-        config.path_to_sv_comp_benchmark_dir = benchdir
-        config.path_to_lisa_instance = lisadir
+    tool = current()
+    if not tool.supports(CHECK):
+        rich.print(f"[bold red]{tool.name} does not support check[/bold red]")
+        raise typer.Exit(code=1)
+    if outdir is not None:
         config.path_to_output_dir = outdir
-        tasks = fetch_tasks(benchdir)
-    else:
-        tasks = get_tasks()
+    tasks = fetch_tasks(tool, benchdir) if benchdir is not None else get_tasks(tool)
 
-    workdir = f"{str(config.path_to_output_dir)}/results"
-    if os.path.exists(workdir):
-        shutil.rmtree(workdir, ignore_errors=True)
+    tool_dir = config.tool_dir(tool.name)
+    results = tool_dir / RESULTS_DIR
+    shutil.rmtree(results, ignore_errors=True)
+    (tool_dir / TIMED_OUT_FILE).unlink(missing_ok=True)
 
+    # one run for each property of each task, as in SV-COMP
+    runs = [Run(task, name, results) for task in tasks for name in task.property_names()]
     start_time = time.time()
     timed_out = []
-    # one run for each property of each task, as in SV-COMP
-    runs = [(task, f) for task in tasks for f in property_files(task)]
-    total_tasks = len(runs)
     lock = Lock()
 
+    def perform(index: int, r: Run):
+        try:
+            r.output_dir.mkdir(parents=True, exist_ok=True)
+            argv, env = check_command(tool, r.task.inputs(), r.property_name, r.property_file, r.output_dir,
+                                      "ERROR", z3, timeout, max_memory, True, tool_args or [])
+            rich.print(f"Running command {index}/{len(runs)}: [bold blue]{' '.join(argv)}[/bold blue]")
+            code, _ = run(argv, env, timeout)
+        except Exception as e:
+            print(f"An unexpected error occurred: {e}", file=sys.stderr)
+            code = -1
+        elapsed = time.strftime("%H:%M:%S", time.gmtime(time.time() - start_time))
+        if code is None:
+            with lock:
+                timed_out.append(r.name)
+            rich.print(f"[yellow]Command {index} timed out. Elapsed time: {elapsed}[/yellow]")
+        elif code != 0:
+            rich.print(f"[red]Command {index} failed with exit code {code}. Elapsed time: {elapsed}[/red]")
+        else:
+            rich.print(f"[green]Command {index} successful. Elapsed time: {elapsed}[/green]")
+
     with ThreadPoolExecutor(max_workers=parallelism) as executor:
-        i = 1
-        for task, property_file in runs:
-            tsk = WorkerTask(
-                task, property_file, start_time, timeout, max_memory, timed_out, total_tasks, i, lock,
-                bug_finding_time_limit if bug_finding_fallback else None, dump_graphs, z3,
-                "Combined" if combined_pdr else "Reachability", certification
-            )
-            i += 1
-            executor.submit(__perform_analysis, tsk)
+        for i, r in enumerate(runs, start=1):
+            executor.submit(perform, i, r)
 
     if timed_out:
-        rich.print("[red]The following tasks timed out:[/red]")
-        with open(f"{str(config.path_to_output_dir)}/timed_out.txt", "w") as f:
+        rich.print("[red]The following runs timed out:[/red]")
+        with open(tool_dir / TIMED_OUT_FILE, "w") as f:
             for t in timed_out:
                 rich.print(f"[red]- {t}[/red]")
                 f.write(f"{t}\n")
 
     if validate_witnesses:
-        validate_run_witnesses(config, runs, timeout, parallelism)
+        __validate_witnesses(tool, runs, set(timed_out), timeout, parallelism)
 
 
-def __perform_analysis(task: WorkerTask):
-    # the input files of a harvested task are saved as one string, separated by spaces
-    run = run_name(task.task, task.property_file)
-    command = get_lisa_cmd(
-        config, str(task.task.input_file).split(), f"results/{run}", task.max_memory,
-        debug=True, property_files=[task.property_file], dump_graphs=task.dump_graphs, z3=task.z3,
-        verifier=task.verifier, time_limit=task.timeout, certification=task.certification
-    )
+def __validate_witnesses(tool: Tool, runs: list[Run], timed_out: set[str], timeout: int, parallelism: int):
+    """
+    Validates the witnesses that the tool wrote with its verdicts (a violation witness with FALSE, a correctness
+    witness with TRUE), if the tool supports their validation. Writes the result of each validation and its reason
+    to validation.txt next to the witness (read by the statistics), and all of them to witness-validation.csv in
+    the folder of the tool.
+    """
+    jobs = []
+    for r in runs:
+        if r.name in timed_out:
+            continue
+        try:
+            verdict = read_report(r.output_dir).verdict()
+        except (OSError, ValueError, TypeError):
+            continue
+        kind = WITNESS_OF_VERDICT.get(verdict)
+        if kind is None or not tool.supports(VALIDATIONS[kind][0]):
+            continue
+        witness = witness_path(tool, kind, r.output_dir, r.property_name)
+        if witness is not None and witness.is_file():
+            jobs.append((r, kind, witness))
 
-    rich.print(
-        f"Running command {task.task_idx}/{task.total_tasks}: [bold blue]{' '.join(command)}[/bold blue]"
-    )
-    proc = subprocess.Popen(command, preexec_fn=os.setsid)
-    try:
-        proc.wait(timeout=task.timeout)
-        if proc.returncode != 0:
-            raise subprocess.CalledProcessError(proc.returncode, command)
-        elapsed = time.time() - task.start_time
-        elapsed_hms = time.strftime("%H:%M:%S", time.gmtime(elapsed))
-        rich.print(
-            f"[green]Command {task.task_idx} successful. Elapsed time: {elapsed_hms}[/green]"
-        )
-    except subprocess.TimeoutExpired:
-        rich.print(
-            f"[yellow]Command {task.task_idx} timed out, waiting for termination...[/yellow]"
-        )
-        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        proc.wait()
-        with task.lock:
-            task.timed_out.append(run)
-        elapsed = time.time() - task.start_time
-        elapsed_hms = time.strftime("%H:%M:%S", time.gmtime(elapsed))
-        rich.print(
-            f"[yellow]Command {task.task_idx} terminated. Elapsed time: {elapsed_hms}[/yellow]"
-        )
-        # as in check, a timeout leaves no time to the bug finding
-        return
-    except Exception as e:
-        print(f"An unexpected error occurred: {e}", file=sys.stderr)
-        elapsed = time.time() - task.start_time
-        elapsed_hms = time.strftime("%H:%M:%S", time.gmtime(elapsed))
-        rich.print(
-            f"[red]Command {task.task_idx} failed. Elapsed time: {elapsed_hms}[/red]"
-        )
+    rich.print(f"Validating {len(jobs)} witnesses with {tool.name}")
 
-    if task.bug_finding_time_limit:
-        run_bug_finding_fallback(config, task.task, Path(str(config.path_to_output_dir)) / "results" / run,
-                                 task.bug_finding_time_limit, [task.property_file])
+    def perform(job):
+        r, kind, witness = job
+        start = time.time()
+        result, reason, _ = validate(tool, kind, str(witness.absolute()), r.property_file, r.task.inputs(), timeout)
+        (witness.parent / VALIDATION_FILE).write_text(f"{result}\n{reason}\n")
+        return r.task.file_name, r.property_name, kind, result, reason, round(time.time() - start, 1)
+
+    with ThreadPoolExecutor(max_workers=parallelism) as executor:
+        results = list(executor.map(perform, jobs))
+
+    with open(config.tool_dir(tool.name) / VALIDATIONS_FILE, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["Test case", "Property", "Witness", "Result", "Reason", "Seconds"])
+        writer.writerows(results)
+
+    confirmed = sum(is_confirmed(kind, result) for _, _, kind, result, _, _ in results)
+    rich.print(f"Witnesses: {len(results)} validated, {confirmed} confirmed")
+
+
+def read_validation(witness: Path) -> str:
+    """
+    The result of the validation of the given witness (first line of validation.txt next to it), or "" if the
+    witness was not validated.
+    """
+    validation = witness.parent / VALIDATION_FILE
+    if not validation.is_file():
+        return ""
+    with open(validation, encoding="utf-8") as f:
+        return f.readline().strip()

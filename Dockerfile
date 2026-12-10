@@ -1,7 +1,11 @@
 # Start from a Python base image
 FROM python:3.13-slim
 
-ENV JLISA="jlisa-0.1.zip"
+# the tool to run (one of tools/), and its distribution (e.g. the zip that gradle builds for jlisa), that contains
+# the home folder of the tool (e.g. jlisa-0.1)
+ARG TOOL=jlisa
+ARG DISTRIBUTION=jlisa-0.1.zip
+ENV TOOL=${TOOL}
 ENV SVCOMP="svcomp-benchmarks-main.zip"
 
 # Install Java 25 from apt
@@ -24,12 +28,13 @@ COPY config_dockerfile.json ./config.json
 COPY run_statistics_dockerfile.sh ./run_statistics.sh
 RUN chmod 777 ./run_statistics.sh
 COPY cli/ ./cli
+COPY tools/ ./tools
 COPY vendor/vendorize.py ./vendor/
 COPY vendor/package_loader.py ./vendor/
 
-COPY ${JLISA} ./jlisa/jlisa.zip
-RUN unzip ./jlisa/jlisa.zip -d ./jlisa/
-RUN rm ./jlisa/jlisa.zip
+COPY ${DISTRIBUTION} ./distribution.zip
+RUN unzip ./distribution.zip -d ./
+RUN rm ./distribution.zip
 COPY ${SVCOMP} ./svcomp-benchmark/svcomp.zip
 RUN unzip ./svcomp-benchmark/svcomp.zip -d ./svcomp-benchmark/
 RUN rm ./svcomp-benchmark/svcomp.zip

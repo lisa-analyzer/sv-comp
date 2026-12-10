@@ -1,6 +1,7 @@
 # Standard library imports
 import os
 import sys
+from pathlib import Path
 
 # Load vendored packages
 from vendor.package_loader import load_packages
@@ -11,78 +12,58 @@ load_packages()
 import typer
 
 # Project-local imports
-from cli.models.config import Config
-from cli.utils.jlisa import jlisa_verdict, run_jlisa_wit
+from cli.tools.runs import CORRECTNESS, VALIDATIONS, VIOLATION, validate
+from cli.tools.tool import current
 
 # CLI setup
 cli = typer.Typer()
-config = Config.get()
-
-# The validator's verdict -> the verdict printed as last line, as for `jlisa check`
-# (for a validator, FALSE means that the witness, i.e. the violation, is confirmed; ERROR (invalid witness format)
-# means that its version of the witness format is not supported (only 2.4 is), ERROR (parsing failed) that it
-# cannot be read, ERROR (invalid witness type) that it is not of the kind given with --type)
-VERDICTS = {
-    "Witness Correct": "FALSE",
-    "Witness Spurious": "TRUE",
-    "Could not validate": "UNKNOWN",
-    "Invalid witness format": "ERROR (invalid witness format)",
-    "Parsing failed": "ERROR (parsing failed)",
-    "Invalid witness type": "ERROR (invalid witness type)",
-}
-
-# The kinds of witness for --type
-WITNESS_TYPES = ("violation", "correctness")
 
 
-@cli.command()
-def validate(
-        witness: str = typer.Option(
-            ...,
-            "-w",
-            "--witness",
-            help="Provide path to the witness to validate (format 2.4)"),
-        property: str = typer.Option(
-            ...,
-            "-p",
-            "--property",
-            help="Provide path to the property file"),
-        inputs: list[str] = typer.Argument(
-            ...,
-            help="The input directories of the task"),
-        witness_type: str | None = typer.Option(
-            None,
-            "--type",
-            help="The kind of witness expected: violation or correctness. A witness of the other kind gives "
-                 "ERROR (invalid witness type) (default: any kind, read from the witness)")):
+def __validate(kind: str, witness: str, property: str, inputs: list[str]):
     """
-    Validate a witness against the input files and a specified property
+    Validates a witness of the given kind, printing the result last, as SV-COMP validators do: TRUE, FALSE,
+    UNKNOWN, or ERROR followed by why. The result is about the property: FALSE confirms a violation witness, TRUE a
+    correctness witness.
     """
-
-    if not config.has_jlisa():
-        print("jlisa not included in this build", file=sys.stderr)
+    tool = current()
+    operation, _ = VALIDATIONS[kind]
+    if not tool.supports(operation) or not tool.is_installed():
+        print(f"{tool.name}: {operation} is not supported by this build", file=sys.stderr)
         print("UNKNOWN")
         raise typer.Exit(code=1)
-
     if not os.path.isfile(witness):
         print(f"witness file not found: {witness}", file=sys.stderr)
         raise typer.Exit(code=1)
-
     if not os.path.isfile(property):
         print(f"property file not found: {property}", file=sys.stderr)
         raise typer.Exit(code=1)
 
-    if witness_type is not None and witness_type not in WITNESS_TYPES:
-        print(f"--type must be violation or correctness, not {witness_type}", file=sys.stderr)
-        raise typer.Exit(code=1)
+    # the paths of the task are passed as they were given, since the validator may compare them with the witness
+    result, reason, output = validate(tool, kind, os.path.abspath(witness), property, inputs)
+    # the output of the validator goes to stderr (in the log), before the result, which must be the last line
+    print(output, end="", file=sys.stderr, flush=True)
+    if reason:
+        print(f"reason: {reason}", file=sys.stderr, flush=True)
+    print(result)
 
-    # jlisa-wit reads the property file, and cannot validate other properties
-    output = run_jlisa_wit(config, "validate", inputs, property,
-                           ["--witness", os.path.abspath(witness)] + (["--type", witness_type] if witness_type else []))
 
-    verdict = jlisa_verdict(output)
-    if verdict not in VERDICTS:
-        verdict = "Could not validate"
-    # the validator's own verdict on stderr (in the log), before the verdict, which must be the last line
-    print(verdict, file=sys.stderr, flush=True)
-    print(VERDICTS[verdict])
+@cli.command("validate-violation")
+def validate_violation(
+        witness: str = typer.Option(..., "-w", "--witness", help="The violation witness to validate"),
+        property: str = typer.Option(..., "-p", "--property", help="The property file"),
+        inputs: list[str] = typer.Argument(..., help="The input files and directories of the task")):
+    """
+    Validate a violation witness; the last line is FALSE (confirmed), TRUE (rejected), UNKNOWN or ERROR (...)
+    """
+    __validate(VIOLATION, witness, property, inputs)
+
+
+@cli.command("validate-correctness")
+def validate_correctness(
+        witness: str = typer.Option(..., "-w", "--witness", help="The correctness witness to validate"),
+        property: str = typer.Option(..., "-p", "--property", help="The property file"),
+        inputs: list[str] = typer.Argument(..., help="The input files and directories of the task")):
+    """
+    Validate a correctness witness; the last line is TRUE (confirmed), FALSE (rejected), UNKNOWN or ERROR (...)
+    """
+    __validate(CORRECTNESS, witness, property, inputs)

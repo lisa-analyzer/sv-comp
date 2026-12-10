@@ -26,14 +26,37 @@ class TaskDefinition:
             for p in properties
         ]
 
-    def are_assertions_expected(self) -> Optional[bool]:
+    def inputs(self) -> list[str]:
+        """
+            The input files and directories of the task (saved as one string, separated by spaces)
+        """
+
+        return str(self.input_file).split()
+
+    def property_names(self) -> list[str]:
+        """
+            The names of the properties of the task: the names of their property files, without extension
+        """
+
+        return [prop.name() for prop in self.properties]
+
+    def expected(self, name: str) -> Optional[bool]:
+        """
+            The expected verdict of the property with the given name, or None if the task does not have it
+        """
+
         for prop in self.properties:
-            if "assert" in prop.property_file:
+            if prop.name() == name:
                 return prop.expected_verdict
         return None
 
-    def are_runtime_exceptions_expected(self) -> Optional[bool]:
+    def property_file(self, name: str) -> Optional[str]:
+        """
+            The property file of the property with the given name (an absolute path), or None if the task does not
+            have it
+        """
+
         for prop in self.properties:
-            if "runtime-exception" in prop.property_file:
-                return prop.expected_verdict
+            if prop.name() == name:
+                return str((Path(self.path_to_definition).parent / prop.property_file).resolve())
         return None

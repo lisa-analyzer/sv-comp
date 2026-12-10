@@ -36,51 +36,29 @@ class LisaReport:
     def list_notices(self) -> list[str]:
         return [n.extract_notice() for n in self.notices]
 
-    # assert specific
-
-    def list_assert_warnings(self) -> list[Warning]:
-        return [w for w in self.warnings if w.is_assertion_warning()]
-
-    def has_assert_warnings(self) -> bool:
-        return len(self.list_assert_warnings()) > 0
-
-    def has_definite_assert_warning(self) -> bool:
-        return any(w.definite for w in self.list_assert_warnings())
-
-    def has_possible_assert_warning(self) -> bool:
-        return any(w.is_possible() for w in self.list_assert_warnings())
-
-    def has_only_refuted_assert_warnings(self) -> bool:
-        return all(w.refuted for w in self.list_assert_warnings())
-
-    def count_possible_assert_reasons(self) -> Counter:
+    def verdict(self) -> str:
         """
-        How many possible assertion warnings the verification left possible for each reason
+        The verdict on the property that the tool checked, from its warnings, that are all about that property:
+        FALSE if a warning is confirmed (definite), TRUE if there are no warnings or all of them are refuted, and
+        UNKNOWN otherwise
         """
-        return self.__count_possible_reasons(self.list_assert_warnings())
+        if any(w.definite for w in self.warnings):
+            return "FALSE"
+        if all(w.refuted for w in self.warnings):
+            return "TRUE"
+        return "UNKNOWN"
 
-    # runtime specific
+    def has_definite_warning(self) -> bool:
+        return any(w.definite for w in self.warnings)
 
-    def list_runtime_warnings(self) -> list[Warning]:
-        return [w for w in self.warnings if w.is_runtime_warning()]
+    def has_possible_warning(self) -> bool:
+        return any(w.is_possible() for w in self.warnings)
 
-    def has_runtime_warnings(self) -> bool:
-        return len(self.list_runtime_warnings()) > 0
-
-    def has_definite_runtime_warning(self) -> bool:
-        return any(w.definite for w in self.list_runtime_warnings())
-
-    def has_possible_runtime_warning(self) -> bool:
-        return any(w.is_possible() for w in self.list_runtime_warnings())
-
-    def has_only_refuted_runtime_warnings(self) -> bool:
-        return all(w.refuted for w in self.list_runtime_warnings())
-
-    def count_possible_runtime_reasons(self) -> Counter:
+    def count_possible_reasons(self) -> Counter:
         """
-        How many possible runtime exception warnings the verification left possible for each reason
+        How many warnings the verification left possible for each reason
         """
-        return self.__count_possible_reasons(self.list_runtime_warnings())
+        return self.__count_possible_reasons(self.warnings)
 
     @staticmethod
     def __count_possible_reasons(warnings: list[Warning]) -> Counter:

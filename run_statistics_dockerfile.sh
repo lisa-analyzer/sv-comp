@@ -1,3 +1,3 @@
-python main.py harvest
-python main.py analyse
-python main.py statistics
+python main.py "$TOOL" harvest
+python main.py "$TOOL" analyse
+python main.py "$TOOL" statistics

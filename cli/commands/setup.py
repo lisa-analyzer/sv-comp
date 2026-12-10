@@ -21,7 +21,8 @@ def setup():
     """
         A prompt.
         Points and records (to the local config file) to essential directories for the tool
-        (e.g., location of LiSA instance, SV COMP benchmark source files, where to output results)
+        (the SV-COMP benchmark directory, and where to output results: each tool writes to a folder of its own
+        in it)
     """
 
     config = Config.get()
@@ -38,9 +39,6 @@ def setup():
 
     path_to_sv_comp_dir_str = Prompt.ask("[bold]Enter path to [green]SV-COMP[/green] benchmark directory[/bold]")
     config.path_to_sv_comp_benchmark_dir = __validate_path(path_to_sv_comp_dir_str)
-
-    path_to_lisa_str = Prompt.ask("[bold]Enter path to [cyan]LiSA[/cyan] instance[/bold]")
-    config.path_to_lisa_instance = __validate_path(path_to_lisa_str)
 
     path_to_output_str = Prompt.ask("[bold]Enter path to [magenta]result output[/magenta] directory[/bold]")
     config.path_to_output_dir = __validate_path(path_to_output_str)

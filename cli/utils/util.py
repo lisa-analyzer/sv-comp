@@ -4,9 +4,7 @@ import tomllib
 import dataclasses
 import sys
 from pathlib import Path
-from enum import Enum
 
-from cli.models.lisa_report.lisa_report import LisaReport
 
 def json_serializer(obj):
     """
@@ -62,56 +60,16 @@ def get_meta_info(field: str):
     except (KeyError, TypeError):
         raise KeyError(f"Field '{field}' not found in {pyproject_path}")
 
-class AssertClassification(Enum):
-    ### FORMAT: (code, sv-comp verdict)
-    # jlisa issues a possible warning for each assertion that the analysis cannot prove, and then verifies
-    # them: a warning is either confirmed (definite), refuted, or left possible
 
-    # no warnings are issued: the analysis proves all assertions
-    NO_WARNINGS = 1, "TRUE"
-
-    # all warnings are refuted by their verification
-    ONLY_REFUTED = 2, "TRUE"
-
-    # some warnings are possible, and none is definite
-    POSSIBLE = 3, "UNKNOWN"
-
-    # some warning is definite: its violation has been confirmed
-    DEFINITE = 4, "FALSE"
+# The folder with the z3 executable that the build downloads and ships next to the executable
+Z3_DIR = "z3"
 
 
-def classify_asserts(lisa_report: LisaReport):
-    if not lisa_report.has_assert_warnings():
-        return AssertClassification.NO_WARNINGS
-    elif lisa_report.has_definite_assert_warning():
-        return AssertClassification.DEFINITE
-    elif lisa_report.has_only_refuted_assert_warnings():
-        return AssertClassification.ONLY_REFUTED
-    return AssertClassification.POSSIBLE
-
-
-class RuntimeClassification(Enum):
-    ### FORMAT: (code, sv-comp verdict)
-    # as for assertions, with the warnings about uncaught runtime exceptions
-
-    # no warnings are issued: the analysis proves that no runtime exception escapes the main method
-    NO_WARNINGS = 1, "TRUE"
-
-    # all warnings are refuted by their verification
-    ONLY_REFUTED = 2, "TRUE"
-
-    # some warnings are possible, and none is definite
-    POSSIBLE = 3, "UNKNOWN"
-
-    # some warning is definite: an uncaught runtime exception has been confirmed
-    DEFINITE = 4, "FALSE"
-
-
-def classify_runtime(lisa_report: LisaReport):
-    if not lisa_report.has_runtime_warnings():
-        return RuntimeClassification.NO_WARNINGS
-    elif lisa_report.has_definite_runtime_warning():
-        return RuntimeClassification.DEFINITE
-    elif lisa_report.has_only_refuted_runtime_warnings():
-        return RuntimeClassification.ONLY_REFUTED
-    return RuntimeClassification.POSSIBLE
+def bundled_z3() -> str | None:
+    """
+    The path to the z3 executable shipped with the archive (z3/z3, next to the executable, or in the project folder
+    when running from the sources), or None if there is none.
+    """
+    base = Path(sys.executable).parent if getattr(sys, "frozen", False) else resource_path(".")
+    z3 = base / Z3_DIR / "z3"
+    return str(z3.absolute()) if z3.is_file() else None

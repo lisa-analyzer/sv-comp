@@ -1,19 +1,35 @@
 #!/usr/bin/python3
+# Standard library imports
+import sys
+from pathlib import Path
+
 # Load vendored packages
 from vendor.package_loader import load_packages
 load_packages()
 
 # Third-party imports
+import rich
 import typer
 
 # Project-local imports
+from cli.tools.tool import ToolError, available, select, selected
 from cli.utils.util import get_meta_info
+
+# the tool is selected first, from the name of the executable or from the first argument (see select)
+try:
+    ARGS = select(sys.argv)
+except ToolError as e:
+    rich.print(f"[bold red]Wrong tool definition:[/bold red] {e}")
+    sys.exit(1)
+TOOL = selected()
 
 # CLI setup
 cli = typer.Typer(
-    name=get_meta_info("project.name"),
+    name=TOOL.name if TOOL else get_meta_info("project.name"),
     rich_markup_mode="rich",
-    help="This CLI tool is intended to help you work with [bold]SV-COMP benchmark suites[/bold].\n\n",
+    help=(f"This CLI tool runs [bold]{TOOL.name}[/bold] on [bold]SV-COMP benchmark suites[/bold].\n\n" if TOOL else
+          "This CLI tool runs LiSA-based tools on [bold]SV-COMP benchmark suites[/bold]. The first argument is "
+          f"the tool: {', '.join(available()) or 'none is defined'}.\n\n"),
     no_args_is_help=True,
     add_completion=False,
     epilog=(
@@ -26,9 +42,15 @@ cli = typer.Typer(
 @cli.callback(invoke_without_command=True)
 def main(
     version: bool = typer.Option(
-        False, "--version", "-v", help="Show the CLI version and exit", is_eager=True
+        False, "--version", "-v", help="Show the version of the tool and exit"
+    ),
+    home: Path = typer.Option(
+        None, "--home", help="The folder of the tool, e.g. a development build (by default, the one of its "
+                             "definition, in the archive)"
     ),
 ):
+    if home is not None and TOOL is not None:
+        TOOL.home_override = home
     if version:
         from cli.commands.version import version as vs
         vs()
@@ -55,4 +77,8 @@ cli.add_typer(compare)
 cli.add_typer(version)
 
 if __name__ == "__main__":
-    cli()
+    try:
+        cli(args=ARGS, prog_name=TOOL.name if TOOL else None)
+    except ToolError as e:
+        rich.print(f"[bold red]Error:[/bold red] {e}")
+        sys.exit(1)

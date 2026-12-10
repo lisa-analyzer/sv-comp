@@ -2,10 +2,6 @@
 import re
 from dataclasses import dataclass, field
 
-# The messages of the warnings issued by the assert checker of jlisa, one for each property
-ASSERTION_MESSAGE = "the assertion might not hold"
-RUNTIME_MESSAGE = "uncaught runtime exception in main method"
-
 # The reasons why the verification of a warning can leave it possible, as the text of the explanations of the
 # verifiers of LiSA identifies them. An explanation (that may span several lines, e.g., when several analysis results
 # were verified, or when a counterexample contains strings with newlines) can give more than one reason (e.g., a
@@ -99,12 +95,6 @@ class Warning:
             ReproducingInput(**i) if isinstance(i, dict) else i for i in (reproducingInputs or ())
         ]
         self.explanation = explanation
-
-    def is_assertion_warning(self) -> bool:
-        return self.message == ASSERTION_MESSAGE
-
-    def is_runtime_warning(self) -> bool:
-        return self.message == RUNTIME_MESSAGE
 
     def is_possible(self) -> bool:
         """

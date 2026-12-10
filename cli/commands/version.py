@@ -6,35 +6,34 @@ import sys
 from vendor.package_loader import load_packages
 load_packages()
 
-# Project-local imports
-from cli.models.config import Config
-
 # Third-party imports
 import rich
 import typer
 
+# Project-local imports
+from cli.tools.tool import current
+
 # CLI setup
 cli = typer.Typer()
-config = Config.get()
 
 
 @cli.command()
 def version():
     """
-        Shows a version of the LiSA's instance in use
+        Shows the version of the tool in use
     """
 
-    if not config.has_jlisa():
-        typer.echo("Configuration is empty. "
-                   "Run [bold]setup[/bold] first and make sure that LiSA instance is specified!")
-        raise typer.Exit()
-
-    command = f"java -cp {config.path_to_lisa_instance} it.unive.jlisa.Main -v"
+    tool = current()
+    command = tool.version_command()
+    if command is None or not tool.is_installed():
+        print(f"{tool.name}: no version available in this build", file=sys.stderr)
+        raise typer.Exit(code=1)
 
     try:
-        result = subprocess.run(command, shell=True, check=True, capture_output=True, text=True)
-        version = result.stdout.split(":")[1].strip()
-        rich.print(f"[green]v{version}[/green]")
-
+        result = subprocess.run(command, check=True, capture_output=True, text=True)
+        # the last part of the first line, after a colon if there is one (e.g. "JLiSA version: 0.1")
+        line = result.stdout.strip().splitlines()[0]
+        rich.print(f"[green]v{line.split(':')[-1].strip()}[/green]")
     except Exception as e:
         print(f"An unexpected error occurred: {e}", file=sys.stderr)
+        raise typer.Exit(code=1)

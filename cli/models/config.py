@@ -1,7 +1,6 @@
 # Standard library imports
 import json
 import dataclasses
-import os
 from pathlib import Path
 from typing import Optional
 from dataclasses import dataclass
@@ -18,20 +17,16 @@ from rich.markup import escape
 # Project-local imports
 from cli.utils.util import json_serializer, resource_path
 
-# CLI setup
-cli = typer.Typer()
 
 @dataclass
 class Config:
     """
-        Data model for the application's configuration settings
+        Data model for the application's configuration settings: where the SV-COMP benchmarks are, and where the
+        results go. Each tool has a folder of its own in the output directory (see tool_dir)
     """
 
     path_to_sv_comp_benchmark_dir: Optional[Path] = None
-    path_to_lisa_instance: Optional[Path] = None
     path_to_output_dir: Optional[Path] = None
-    # the numerical domain of jlisa (option -n)
-    numerical_domain: str = "ConstantPropagation"
 
     @classmethod
     def get(cls) -> 'Config':
@@ -42,55 +37,33 @@ class Config:
         config_file = resource_path("config.json")
 
         if not config_file.exists():
-            rich.print(f"[bold yellow]Missing configuration file.[/bold yellow]")
             return cls()
-        
+
         config_dict = json.loads(config_file.read_text())
         bench_dir = config_dict.get('path_to_sv_comp_benchmark_dir')
-        lisa_inst = cls.__resolve_classpath(config_dict.get('path_to_lisa_instance'))
         out_dir = config_dict.get('path_to_output_dir')
-        
+
         return cls(
             path_to_sv_comp_benchmark_dir=Path(bench_dir) if bench_dir else None,
-            path_to_lisa_instance=Path(lisa_inst) if lisa_inst else None,
             path_to_output_dir=Path(out_dir) if out_dir else None,
-            numerical_domain=config_dict.get('numerical_domain', "ConstantPropagation")
         )
 
-    @staticmethod
-    def __resolve_classpath(classpath: Optional[str]) -> Optional[str]:
+    def tool_dir(self, tool_name: str) -> Path:
         """
-            A classpath (e.g. "jlisa-0.1/lib/*", quotes included) relative to the working directory,
-            else to the bundle (see resource_path)
+            The folder of the results of the given tool, in the output directory
         """
 
-        if not classpath:
-            return None
-        if os.path.exists(Config.lib_dir(classpath)):
-            return classpath
-        return str(resource_path(classpath))
-
-    @staticmethod
-    def lib_dir(classpath) -> Path:
-        """
-            The directory of a classpath, without its quotes and trailing *
-        """
-
-        return Path(str(classpath).replace('"', '').removesuffix('*'))
-
-    def has_jlisa(self) -> bool:
-        return self.path_to_lisa_instance is not None and self.lib_dir(self.path_to_lisa_instance).is_dir()
+        if self.path_to_output_dir is None:
+            rich.print("[bold red]No output directory configured.[/bold red] Run [bold]setup[/bold] first!")
+            raise typer.Exit(code=1)
+        return self.path_to_output_dir / tool_name
 
     def is_empty(self) -> bool:
         """
             A utility method to check if the configuration is empty
         """
 
-        return (
-                self.path_to_sv_comp_benchmark_dir is None and
-                self.path_to_lisa_instance is None and
-                self.path_to_output_dir is None
-        )
+        return self.path_to_sv_comp_benchmark_dir is None and self.path_to_output_dir is None
 
     def save(self):
         config_file: Path = Path.cwd() / "config.json"
@@ -104,5 +77,5 @@ class Config:
         """
 
         if self.is_empty():
-            typer.echo("Configuration is empty. Run [bold]setup[/bold] first!")
-            raise typer.Exit()
+            rich.print("Configuration is empty. Run [bold]setup[/bold] first!")
+            raise typer.Exit(code=1)
