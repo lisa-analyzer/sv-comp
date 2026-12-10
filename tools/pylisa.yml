@@ -1,0 +1,28 @@
+# PyLiSA, the Python frontend of LiSA (https://github.com/lisa-analyzer/pylisa)
+name: pylisa
+language: python
+home: pylisa-0.1
+properties: [assertion-safety, arithmetic, data-lookup, dynamic-typing]
+
+version: ["{java}", -cp, "{home}/lib/*", it.unive.pylisa.PyLiSA, -v]
+
+check:
+  command:
+    - "{java}"
+    - ["-Xmx{max_memory}G"]
+    - [-cp, "{home}/lib/*", it.unive.pylisa.PyLiSA]
+    - [-s, "{inputs}"]
+    - [-o, "{output_dir}", -n, ConstantPropagation, -m, Statistics, -c, Assert, -t, Combined, --no-html]
+    - [-l, "{log_level}"]
+    - [--svcomp-property, "{property_file}"]
+    - [--z3, "{z3}"]
+    - [--time-limit, "{time_limit}"]
+    - [-d, -e]
+  # SV-COMP limits the CPU time of a run to 900 seconds, that also the threads of the virtual machine and z3
+  # consume, so pylisa must end well before
+  time_limit: 600
+
+build:
+  run: [./gradlew, clean, build, --refresh-dependencies, -x, test, -x, spotlessApply, -x, spotlessCheck,
+        --no-configuration-cache]
+  distribution: build/distributions/*.zip
