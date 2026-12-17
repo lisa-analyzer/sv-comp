@@ -136,7 +136,7 @@ import typer
 The CLI tool comes equipped with a Docker image to run the process end-to-end.
 The docker image expects:
 
-- the tool to run (`TOOL`, by default `jlisa`), and the zip of its distribution (`DISTRIBUTION`, by default `jlisa-0.1.zip`), which contains its home folder (e.g. `jlisa-0.1/`). For JLiSA and PyLiSA, it is obtained by running `gradle distZip` on their project, in the directory `build/distributions`. Note that they must be compiled with Java 21 or below.
+- the tool to run (`TOOL`, by default `jlisa`), and the zip of its distribution (`DISTRIBUTION`, by default `jlisa-0.1.zip`), which contains its home folder (e.g. `jlisa-0.1/`). For JLiSA and PyLiSA, it is obtained by running `gradle distZip` on their project, in the directory `build/distributions`. Note that they must be compiled with Java 21 or higher.
 - a zip file containing the root of the SV-COMP Benchmarks. This can be downloaded from [here](https://gitlab.com/sosy-lab/benchmarking/sv-benchmarks/-/archive/main/sv-benchmarks-main.zip). Unfortunately, this archive is **huge**, so it is better to remove all the benchmarks that are not in the subfolder of the language of the tool.
 
 The Docker image can be run as follows
